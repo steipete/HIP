@@ -24,6 +24,7 @@ THE SOFTWARE.
 
 #include <cuda_runtime_api.h>
 #include <cuda.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -584,9 +585,39 @@ inline static hipError_t hipStreamQuery(hipStream_t stream)
     return hipCUDAErrorTohipError(cudaStreamQuery(stream));
 }
 
+typedef struct hipStreamCallbackShim {
+    hipStreamCallback_t callback;
+    void *userData;
+} hipStreamCallbackShim;
+
+// CUDA invokes this with a cudaError_t. Translate it before the HIP callback
+// sees the status. hipErrorMemoryAllocation is 1002, while cudaErrorMemoryAllocation
+// is 2, which HIP treats as hipErrorOutOfMemory.
+static void hipStreamAddCallbackFromCuda(cudaStream_t stream, cudaError_t status, void *userData)
+{
+    hipStreamCallbackShim *shim = (hipStreamCallbackShim *)userData;
+    hipStreamCallback_t callback = shim->callback;
+    void *data = shim->userData;
+    free(shim);
+    callback(stream, hipCUDAErrorTohipError(status), data);
+}
+
 inline static hipError_t hipStreamAddCallback(hipStream_t stream, hipStreamCallback_t callback, void *userData, unsigned int flags)
 {
-    return hipCUDAErrorTohipError(cudaStreamAddCallback(stream, (cudaStreamCallback_t)callback, userData, flags));
+    if (callback == NULL) {
+        return hipErrorInvalidValue;
+    }
+    hipStreamCallbackShim *shim = (hipStreamCallbackShim *)malloc(sizeof(*shim));
+    if (shim == NULL) {
+        return hipErrorMemoryAllocation;
+    }
+    shim->callback = callback;
+    shim->userData = userData;
+    cudaError_t err = cudaStreamAddCallback(stream, hipStreamAddCallbackFromCuda, shim, flags);
+    if (err != cudaSuccess) {
+        free(shim);
+    }
+    return hipCUDAErrorTohipError(err);
 }
 
 inline static hipError_t hipDriverGetVersion(int *driverVersion)
